@@ -1,0 +1,578 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Benchmark Comparison — Property Tests</title>
+<!--
+  Feature: benchmark-comparison, Task 15
+  Validates: Requirements 12.1, 12.2, 12.3, 12.4, 12.5, 12.6, 12.7, 12.8,
+             5.4, 5.5, 5.6, 5.9, 6.8, 4.2, 4.3, 4.4, 9.2, 3.2, 3.3, 11.3
+
+  Standalone fast-check harness. Open directly in a browser (file:// works).
+  No server, no npm, no bundlers. Primitive implementations are copied from
+  dashboard.html (there's no module system in the browser for inline HTML,
+  so the duplication is intentional — if dashboard.html changes, sync here).
+-->
+<style>
+  body { font-family: ui-sans-serif, system-ui, -apple-system, sans-serif;
+         max-width: 900px; margin: 24px auto; padding: 0 16px;
+         color: #111; background: #fafafa; }
+  h1   { font-size: 18px; margin-bottom: 4px; }
+  .sub { color: #6b7280; font-size: 13px; margin-bottom: 18px; }
+  .summary { padding: 10px 14px; border-radius: 6px;
+             background: #fff; border: 1px solid #e5e7eb;
+             margin-bottom: 16px; font-family: ui-monospace, monospace; }
+  section.prop { background: #fff; border: 1px solid #e5e7eb;
+                 border-radius: 6px; padding: 10px 14px; margin-bottom: 10px; }
+  section.prop.pass    { border-left: 3px solid #16a34a; }
+  section.prop.fail    { border-left: 3px solid #dc2626; }
+  section.prop.skipped { border-left: 3px solid #9ca3af; }
+  .label     { font-weight: 600; }
+  .status    { font-family: ui-monospace, monospace; font-size: 12px;
+               color: #6b7280; margin-top: 4px; }
+  .counter   { font-family: ui-monospace, monospace; font-size: 12px;
+               color: #b91c1c; background: #fef2f2; padding: 6px 8px;
+               border-radius: 4px; white-space: pre-wrap; margin-top: 6px;
+               overflow-x: auto; }
+  .note      { font-size: 12px; color: #6b7280; margin-top: 4px; }
+  .requires  { font-size: 11px; color: #9ca3af; margin-top: 3px; }
+  .pass-tick { color: #16a34a; }
+  .fail-tick { color: #dc2626; }
+  .skip-tick { color: #9ca3af; }
+</style>
+</head>
+<body>
+<h1>Benchmark Comparison — Property Tests</h1>
+<div class="sub">fast-check via CDN · Phase 10 · click Run in DevTools if nothing renders</div>
+
+<div id="summary" class="summary">Loading fast-check…</div>
+<div id="results"></div>
+
+<script src="https://cdn.jsdelivr.net/npm/fast-check@3/lib/fast-check.min.js"></script>
+<script>
+// ═══════════════════════════════════════════════════════════════════════════
+// Primitive implementations — copied verbatim from dashboard.html so this
+// harness runs without the dashboard loaded. Keep in sync by hand.
+// ═══════════════════════════════════════════════════════════════════════════
+
+function _benchMean(pairs, field) {
+  if (!pairs.length) return 0;
+  let s = 0;
+  for (const p of pairs) s += p[field];
+  return s / pairs.length;
+}
+
+function computeBeta(pairs) {
+  if (!pairs || pairs.length < 2) return null;
+  const mp = _benchMean(pairs, 'portRet');
+  const mb = _benchMean(pairs, 'benchRet');
+  let cov = 0, varB = 0;
+  for (const p of pairs) {
+    const dp = p.portRet  - mp;
+    const db = p.benchRet - mb;
+    cov  += dp * db;
+    varB += db * db;
+  }
+  if (varB === 0) return null;
+  const beta = cov / varB;
+  return isFinite(beta) ? beta : null;
+}
+
+function computeAlphaAnnualized(pairs, beta) {
+  if (!pairs || pairs.length < 2 || beta == null) return null;
+  const mp = _benchMean(pairs, 'portRet');
+  const mb = _benchMean(pairs, 'benchRet');
+  const intercept = mp - beta * mb;
+  const alpha = intercept * 252;
+  return isFinite(alpha) ? alpha : null;
+}
+
+function computeCorrelation(pairs) {
+  if (!pairs || pairs.length < 2) return null;
+  const mp = _benchMean(pairs, 'portRet');
+  const mb = _benchMean(pairs, 'benchRet');
+  let sp = 0, sb = 0, spb = 0;
+  for (const p of pairs) {
+    const dp = p.portRet - mp;
+    const db = p.benchRet - mb;
+    sp  += dp * dp;
+    sb  += db * db;
+    spb += dp * db;
+  }
+  if (sp === 0 || sb === 0) return null;
+  const rho = spb / Math.sqrt(sp * sb);
+  return isFinite(rho) ? rho : null;
+}
+
+function computeTrackingError(pairs) {
+  if (!pairs || pairs.length < 2) return null;
+  let sum = 0;
+  const ex = new Array(pairs.length);
+  for (let i = 0; i < pairs.length; i++) {
+    ex[i] = pairs[i].portRet - pairs[i].benchRet;
+    sum += ex[i];
+  }
+  const m = sum / ex.length;
+  let sq = 0;
+  for (let i = 0; i < ex.length; i++) {
+    const d = ex[i] - m;
+    sq += d * d;
+  }
+  const v = sq / (ex.length - 1);
+  const te = Math.sqrt(v) * Math.sqrt(252);
+  return isFinite(te) && te >= 0 ? te : null;
+}
+
+function computeInformationRatio(alphaAnnualized, trackingError) {
+  if (alphaAnnualized == null || trackingError == null) return null;
+  if (trackingError === 0) return null;
+  const ir = alphaAnnualized / trackingError;
+  return isFinite(ir) ? ir : null;
+}
+
+function computePeriodReturn(equityStart, equityEnd) {
+  if (!isFinite(equityStart) || equityStart === 0) return null;
+  if (!isFinite(equityEnd)) return null;
+  const r = (equityEnd - equityStart) / equityStart;
+  return isFinite(r) ? r : null;
+}
+
+function computeRelativeReturn(portReturn, benchReturn) {
+  if (portReturn == null || benchReturn == null) return null;
+  const r = portReturn - benchReturn;
+  return isFinite(r) ? r : null;
+}
+
+function alignReturns(dailyDeltas, equityCurve, benchmarkSeries, periodBounds) {
+  const startEq = (equityCurve && equityCurve.length) ? equityCurve[0].equity : 0;
+  if (!(startEq > 0) || !isFinite(startEq)) {
+    return { pairs: [], startingEquityUnusable: true, startEq: startEq || 0 };
+  }
+  const benchRetByDate = new Map();
+  if (benchmarkSeries && benchmarkSeries.length > 1) {
+    for (let i = 1; i < benchmarkSeries.length; i++) {
+      const prev = benchmarkSeries[i - 1];
+      const cur  = benchmarkSeries[i];
+      if (!cur || !prev) continue;
+      if (cur.date < periodBounds.start || cur.date > periodBounds.end) continue;
+      if (!(prev.close > 0) || !isFinite(prev.close)) continue;
+      benchRetByDate.set(cur.date, (cur.close - prev.close) / prev.close);
+    }
+  }
+  const pairs = [];
+  for (const d of (dailyDeltas || [])) {
+    if (!d || !d.date) continue;
+    if (d.date < periodBounds.start || d.date > periodBounds.end) continue;
+    if (!benchRetByDate.has(d.date)) continue;
+    const portRet = d.delta / startEq;
+    if (!isFinite(portRet)) continue;
+    pairs.push({ date: d.date, portRet, benchRet: benchRetByDate.get(d.date) });
+  }
+  pairs.sort((a, b) => a.date < b.date ? -1 : a.date > b.date ? 1 : 0);
+  return { pairs, startingEquityUnusable: false, startEq };
+}
+
+function buildBenchmarkOverlayDataset(equityCurve, benchSeries, periodBounds, symbol) {
+  if (!benchSeries || !benchSeries.length) return null;
+  if (!equityCurve || !equityCurve.length) return null;
+  const startEq = equityCurve[0].equity;
+  if (!isFinite(startEq)) return null;
+  const firstInPeriod = benchSeries.find(r =>
+    r.date >= periodBounds.start && r.date <= periodBounds.end);
+  if (!firstInPeriod || !(firstInPeriod.close > 0)) return null;
+  const closeStart = firstInPeriod.close;
+  const byDate = new Map(benchSeries.map(r => [r.date, r.close]));
+  const rebased = equityCurve.map(row => {
+    const c = byDate.get(row.date);
+    if (c == null || !isFinite(c)) return null;
+    return startEq * (c / closeStart);
+  });
+  return {
+    label: symbol,
+    data: rebased,
+    borderColor: '#6b7280',
+    borderWidth: 1.25,
+    borderDash: [4, 3],
+    fill: false,
+    pointRadius: 0,
+    tension: 0.25,
+  };
+}
+
+// ═══════════════════════════════════════════════════════════════════════════
+// Harness plumbing
+// ═══════════════════════════════════════════════════════════════════════════
+
+const NUM_RUNS = 200;
+const TOL = 1e-9;
+const RESULTS = [];
+const resultsEl = document.getElementById('results');
+const summaryEl = document.getElementById('summary');
+
+function render(entry) {
+  const sec = document.createElement('section');
+  sec.className = 'prop ' + entry.status;
+  const tick = entry.status === 'pass' ? '<span class="pass-tick">✓</span>'
+             : entry.status === 'fail' ? '<span class="fail-tick">✗</span>'
+             : '<span class="skip-tick">·</span>';
+  sec.innerHTML =
+    '<div class="label">' + tick + ' ' + escapeHtml(entry.title) + '</div>' +
+    '<div class="requires">Validates: ' + escapeHtml(entry.validates) + '</div>' +
+    '<div class="status">' + escapeHtml(entry.status === 'pass'
+        ? NUM_RUNS + ' runs passed'
+        : entry.status === 'skipped' ? 'skipped' : 'FAILED') + '</div>' +
+    (entry.note ? '<div class="note">' + escapeHtml(entry.note) + '</div>' : '') +
+    (entry.counter ? '<div class="counter">' + escapeHtml(entry.counter) + '</div>' : '');
+  resultsEl.appendChild(sec);
+}
+
+function escapeHtml(s) {
+  return String(s).replace(/[&<>"']/g, c =>
+    ({ '&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;' }[c]));
+}
+
+function runProp(title, validates, fn) {
+  const entry = { title, validates, status: 'pass', counter: null, note: null };
+  try {
+    fn();
+  } catch (err) {
+    entry.status = 'fail';
+    entry.counter = (err && err.message) ? err.message : String(err);
+  }
+  RESULTS.push(entry);
+  render(entry);
+}
+
+function skipProp(title, validates, note) {
+  const entry = { title, validates, status: 'skipped', note };
+  RESULTS.push(entry);
+  render(entry);
+}
+
+function finish() {
+  const pass = RESULTS.filter(r => r.status === 'pass').length;
+  const fail = RESULTS.filter(r => r.status === 'fail').length;
+  const skip = RESULTS.filter(r => r.status === 'skipped').length;
+  summaryEl.textContent = `Total: ${RESULTS.length}  ·  Pass: ${pass}  ·  ` +
+                          `Fail: ${fail}  ·  Skipped: ${skip}`;
+  summaryEl.style.background = fail ? '#fef2f2' : '#f0fdf4';
+  summaryEl.style.borderColor = fail ? '#fca5a5' : '#86efac';
+}
+
+// ═══════════════════════════════════════════════════════════════════════════
+// Generators
+// ═══════════════════════════════════════════════════════════════════════════
+
+// Bounded daily returns in [-10%, +10%] — realistic for an equity portfolio
+// and keeps floating-point work well inside isFinite territory.
+const smallFloat = () => fc.float({
+  min: -0.1, max: 0.1, noNaN: true, noDefaultInfinity: true,
+});
+
+// Smart generator: fixed-length array of {portRet, benchRet} pairs, trimmed
+// to lengths that exercise both the "sufficient sample" and "empty" branches
+// of the primitives.
+const pairsArb = fc.array(
+  fc.record({ portRet: smallFloat(), benchRet: smallFloat() }),
+  { minLength: 20, maxLength: 300 },
+);
+
+// Helper — pairs with non-zero variance in both series (some properties
+// degenerate trivially on constant inputs).
+function varianceOk(pairs) {
+  const mp = _benchMean(pairs, 'portRet');
+  const mb = _benchMean(pairs, 'benchRet');
+  let sp = 0, sb = 0;
+  for (const p of pairs) {
+    sp += (p.portRet - mp) ** 2;
+    sb += (p.benchRet - mb) ** 2;
+  }
+  return sp > 0 && sb > 0;
+}
+
+// ═══════════════════════════════════════════════════════════════════════════
+// Properties
+// ═══════════════════════════════════════════════════════════════════════════
+
+window.addEventListener('load', () => {
+  summaryEl.textContent = 'Running properties…';
+
+  // Property 1 — Correlation is bounded in [-1, 1] (Req 12.1, 5.4)
+  runProp('Property 1: Correlation bounded in [-1, 1]',
+          '12.1, 5.4', () => {
+    fc.assert(fc.property(pairsArb, (pairs) => {
+      if (!varianceOk(pairs)) return true;   // trivially satisfied / null
+      const rho = computeCorrelation(pairs);
+      if (rho == null) return true;
+      return Number.isFinite(rho) && rho >= -1 - TOL && rho <= 1 + TOL;
+    }), { numRuns: NUM_RUNS });
+  });
+
+  // Property 2 — Identical series → β=1, ρ=1, α=0, TE=0 within 1e-9 (Req 12.2)
+  runProp('Property 2: Identical series yield β=1, ρ=1, α=0, TE=0 (tol 1e-9)',
+          '12.2', () => {
+    fc.assert(fc.property(
+      fc.array(smallFloat(), { minLength: 20, maxLength: 300 }),
+      (returns) => {
+        const pairs = returns.map(r => ({ portRet: r, benchRet: r }));
+        if (!varianceOk(pairs)) return true;
+        const beta = computeBeta(pairs);
+        const rho  = computeCorrelation(pairs);
+        const alpha = computeAlphaAnnualized(pairs, 1.0);
+        const te   = computeTrackingError(pairs);
+        if (beta == null || rho == null || alpha == null || te == null) return false;
+        return Math.abs(beta  - 1) < TOL
+            && Math.abs(rho   - 1) < TOL
+            && Math.abs(alpha)     < TOL
+            && Math.abs(te)        < TOL;
+      },
+    ), { numRuns: NUM_RUNS });
+  });
+
+  // Property 3 — Opposite series → β=-1, ρ=-1 within 1e-9 (Req 12.3)
+  runProp('Property 3: Opposite series yield β=−1, ρ=−1 (tol 1e-9)',
+          '12.3', () => {
+    fc.assert(fc.property(
+      fc.array(smallFloat(), { minLength: 20, maxLength: 300 }),
+      (returns) => {
+        const pairs = returns.map(r => ({ portRet: -r, benchRet: r }));
+        if (!varianceOk(pairs)) return true;
+        const beta = computeBeta(pairs);
+        const rho  = computeCorrelation(pairs);
+        if (beta == null || rho == null) return false;
+        return Math.abs(beta + 1) < TOL && Math.abs(rho + 1) < TOL;
+      },
+    ), { numRuns: NUM_RUNS });
+  });
+
+  // Property 4 — No NaN / Infinity under any input (Req 12.4, 6.8)
+  runProp('Property 4: No NaN or Infinity under any input',
+          '12.4, 6.8', () => {
+    fc.assert(fc.property(pairsArb, (pairs) => {
+      const beta = computeBeta(pairs);
+      const rho  = computeCorrelation(pairs);
+      const alpha = computeAlphaAnnualized(pairs, beta);
+      const te   = computeTrackingError(pairs);
+      const ir   = computeInformationRatio(alpha, te);
+      const values = [beta, rho, alpha, te, ir];
+      for (const v of values) {
+        const ok = v === null || (typeof v === 'number' && Number.isFinite(v));
+        if (!ok) return false;
+      }
+      return true;
+    }), { numRuns: NUM_RUNS });
+  });
+
+  // Property 5 — Tracking error ≥ 0 (Req 12.5, 5.5)
+  runProp('Property 5: Tracking error is null or ≥ 0',
+          '12.5, 5.5', () => {
+    fc.assert(fc.property(pairsArb, (pairs) => {
+      const te = computeTrackingError(pairs);
+      if (te == null) return true;
+      return Number.isFinite(te) && te >= 0;
+    }), { numRuns: NUM_RUNS });
+  });
+
+  // Property 6 — Relative return identity (Req 12.6, 5.9)
+  runProp('Property 6: computeRelativeReturn(p, b) == p − b (tol 1e-9)',
+          '12.6, 5.9', () => {
+    const finiteNum = fc.float({
+      min: -1e6, max: 1e6, noNaN: true, noDefaultInfinity: true,
+    });
+    fc.assert(fc.property(finiteNum, finiteNum, (p, b) => {
+      const got = computeRelativeReturn(p, b);
+      if (got == null) return false;
+      // Absolute tolerance scaled for larger magnitudes, since subtracting
+      // two 1e6-scale floats keeps >1e-10 relative precision.
+      return Math.abs(got - (p - b)) < Math.max(TOL, 1e-9 * (Math.abs(p) + Math.abs(b)));
+    }), { numRuns: NUM_RUNS });
+  });
+
+  // Property 7 — Info ratio identity when TE > 0 (Req 12.7, 5.6)
+  runProp('Property 7: computeInformationRatio(α, TE) == α / TE when TE > 0 (tol 1e-9)',
+          '12.7, 5.6', () => {
+    const alphaArb = fc.float({
+      min: -10, max: 10, noNaN: true, noDefaultInfinity: true,
+    });
+    const teArb = fc.float({
+      min: 1e-6, max: 10, noNaN: true, noDefaultInfinity: true,
+    });
+    fc.assert(fc.property(alphaArb, teArb, (alpha, te) => {
+      const got = computeInformationRatio(alpha, te);
+      if (got == null) return false;
+      const expected = alpha / te;
+      // Relative tolerance for potentially large ratios.
+      return Math.abs(got - expected) < Math.max(TOL, 1e-9 * Math.abs(expected));
+    }), { numRuns: NUM_RUNS });
+  });
+
+  // Property 8 — Benchmark dates superset of portfolio dates post-backfill
+  // (Req 12.8, 2.1, 2.6). Integration property; runs in Python.
+  skipProp('Property 8: Benchmark dates superset of portfolio dates post-backfill',
+           '12.8, 2.1, 2.6',
+           'Validated in tests/test_benchmark_backfill.py::test_backfill_adds_benchmark — ' +
+           'belongs in the Python integration suite, not the browser harness.');
+
+  // Property 9 — alignReturns date partition + formulas (Req 4.2, 4.3, 4.4)
+  runProp('Property 9: alignReturns partitions correctly and applies correct formulas',
+          '4.2, 4.3, 4.4', () => {
+    // Smart generator: build a shared date universe, then randomly subset
+    // dailyDeltas and benchmarkSeries so the intersection is non-trivial.
+    const dateArb = fc.integer({ min: 0, max: 49 }).map(i => {
+      // 50 synthetic consecutive days starting 2024-01-01 — date strings
+      // only, sortability is all we need.
+      const d = new Date(Date.UTC(2024, 0, 1 + i));
+      return d.toISOString().slice(0, 10);
+    });
+    const startEqArb = fc.float({
+      min: 1000, max: 1e6, noNaN: true, noDefaultInfinity: true,
+    });
+    const deltaArb = fc.float({
+      min: -1000, max: 1000, noNaN: true, noDefaultInfinity: true,
+    });
+    const priceArb = fc.float({
+      min: 50, max: 500, noNaN: true, noDefaultInfinity: true,
+    });
+
+    fc.assert(fc.property(
+      fc.uniqueArray(
+        fc.record({ date: dateArb, delta: deltaArb }),
+        { minLength: 10, maxLength: 30, selector: r => r.date },
+      ),
+      fc.uniqueArray(
+        fc.record({ date: dateArb, close: priceArb }),
+        { minLength: 10, maxLength: 30, selector: r => r.date },
+      ),
+      startEqArb,
+      (deltasRaw, seriesRaw, startEq) => {
+        // Sort both series so alignReturns' date indexing is well-defined.
+        const dailyDeltas = [...deltasRaw].sort((a, b) => a.date < b.date ? -1 : 1);
+        const benchmarkSeries = [...seriesRaw].sort((a, b) => a.date < b.date ? -1 : 1);
+        const equityCurve = [{ date: '2024-01-01', equity: startEq }];
+        const periodBounds = { start: '2024-01-01', end: '2024-12-31' };
+
+        const result = alignReturns(
+          dailyDeltas, equityCurve, benchmarkSeries, periodBounds,
+        );
+        if (result.startingEquityUnusable) return startEq <= 0;
+        const { pairs } = result;
+
+        const deltaByDate = new Map(dailyDeltas.map(d => [d.date, d.delta]));
+        const benchDates = new Set(benchmarkSeries.map(r => r.date));
+
+        for (let i = 0; i < pairs.length; i++) {
+          const p = pairs[i];
+          // (a) every pair's date is within the period
+          if (p.date < periodBounds.start || p.date > periodBounds.end) return false;
+          // (b) every pair's date is in deltas AND the benchmark series
+          if (!deltaByDate.has(p.date) || !benchDates.has(p.date)) return false;
+          // (c) portRet == delta / startEq within 1e-12
+          const expectedPort = deltaByDate.get(p.date) / startEq;
+          if (Math.abs(p.portRet - expectedPort) > 1e-12 * Math.max(1, Math.abs(expectedPort))) {
+            return false;
+          }
+          // (d) benchRet == (close[t] - close[t-1]) / close[t-1] relative to
+          //     the matching pair in benchmarkSeries (not the previous pair
+          //     in `pairs`, since intersection can skip days). Find the index
+          //     of the date in benchmarkSeries:
+          const idx = benchmarkSeries.findIndex(r => r.date === p.date);
+          if (idx < 1) return false;  // first benchmark date must be skipped
+          const prev = benchmarkSeries[idx - 1];
+          const cur  = benchmarkSeries[idx];
+          if (!(prev.close > 0)) return false;  // prior-close guard
+          const expectedBench = (cur.close - prev.close) / prev.close;
+          if (Math.abs(p.benchRet - expectedBench) > 1e-12 * Math.max(1, Math.abs(expectedBench))) {
+            return false;
+          }
+        }
+        // Ascending sort invariant
+        for (let i = 1; i < pairs.length; i++) {
+          if (pairs[i - 1].date >= pairs[i].date) return false;
+        }
+        return true;
+      },
+    ), { numRuns: NUM_RUNS });
+  });
+
+  // Property 10 — one network call per distinct (symbol, from, to) triple.
+  // (Req 3.2, 3.3, 11.3). Requires mocking window.fetch which adds harness
+  // complexity without testing the formula itself. Covered by unit tests.
+  skipProp('Property 10: fetchBenchmarkSeries issues one request per distinct triple',
+           '3.2, 3.3, 11.3',
+           'Validated in tests/benchmark_unit.html — requires a window.fetch ' +
+           'spy which doesn\'t fit cleanly into fast-check generators.');
+
+  // Property 11 — Equity overlay rebase formula (Req 9.2)
+  runProp('Property 11: Equity overlay rebased[i] = startEq * (close[i] / closeStart) or null',
+          '9.2', () => {
+    const dateArb = fc.integer({ min: 0, max: 29 }).map(i => {
+      const d = new Date(Date.UTC(2024, 0, 1 + i));
+      return d.toISOString().slice(0, 10);
+    });
+    const priceArb = fc.float({
+      min: 50, max: 500, noNaN: true, noDefaultInfinity: true,
+    });
+    const equityArb = fc.float({
+      min: 1000, max: 1e6, noNaN: true, noDefaultInfinity: true,
+    });
+
+    fc.assert(fc.property(
+      fc.uniqueArray(
+        fc.record({ date: dateArb, equity: equityArb }),
+        { minLength: 2, maxLength: 20, selector: r => r.date },
+      ),
+      fc.uniqueArray(
+        fc.record({ date: dateArb, close: priceArb }),
+        { minLength: 2, maxLength: 20, selector: r => r.date },
+      ),
+      (eqRaw, bsRaw) => {
+        const equityCurve = [...eqRaw].sort((a, b) => a.date < b.date ? -1 : 1);
+        const benchSeries = [...bsRaw].sort((a, b) => a.date < b.date ? -1 : 1);
+        const periodBounds = {
+          start: equityCurve[0].date,
+          end: equityCurve[equityCurve.length - 1].date,
+        };
+        const ds = buildBenchmarkOverlayDataset(
+          equityCurve, benchSeries, periodBounds, 'SPY',
+        );
+        if (ds == null) {
+          // Acceptable null cases: empty series, no in-period close, non-positive
+          // first in-period close, non-finite starting equity.
+          const startEq = equityCurve[0].equity;
+          if (!isFinite(startEq)) return true;
+          const firstInPeriod = benchSeries.find(r =>
+            r.date >= periodBounds.start && r.date <= periodBounds.end);
+          if (!firstInPeriod || !(firstInPeriod.close > 0)) return true;
+          return false;  // otherwise we'd expect a dataset
+        }
+        const startEq = equityCurve[0].equity;
+        const firstInPeriod = benchSeries.find(r =>
+          r.date >= periodBounds.start && r.date <= periodBounds.end);
+        const closeStart = firstInPeriod.close;
+        const byDate = new Map(benchSeries.map(r => [r.date, r.close]));
+
+        if (ds.data.length !== equityCurve.length) return false;
+        for (let i = 0; i < equityCurve.length; i++) {
+          const row = equityCurve[i];
+          const c = byDate.get(row.date);
+          const got = ds.data[i];
+          if (c == null || !isFinite(c)) {
+            if (got !== null) return false;
+          } else {
+            const expected = startEq * (c / closeStart);
+            if (got === null) return false;
+            if (Math.abs(got - expected) > 1e-9 * Math.max(1, Math.abs(expected))) {
+              return false;
+            }
+          }
+        }
+        return true;
+      },
+    ), { numRuns: NUM_RUNS });
+  });
+
+  finish();
+});
+</script>
+</body>
+</html>

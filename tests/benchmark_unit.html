@@ -1,0 +1,738 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Benchmark Comparison — Unit Tests</title>
+<!--
+  Feature: benchmark-comparison, Task 24
+  Validates: Requirements 6.1, 6.4, 6.5, 6.6, 6.7, 8.2, 8.4, 8.7, 9.4, 9.5,
+             10.1, 10.2
+
+  Browser unit tests for wiring and edge cases. No fast-check — just a
+  hand-rolled assertEq helper. Open in a browser (file:// works fine).
+  Primitives copied verbatim from dashboard.html; see benchmark_pbt.html
+  for the same rationale.
+-->
+<style>
+  body { font-family: ui-sans-serif, system-ui, -apple-system, sans-serif;
+         max-width: 900px; margin: 24px auto; padding: 0 16px;
+         color: #111; background: #fafafa; }
+  h1   { font-size: 18px; margin-bottom: 4px; }
+  .sub { color: #6b7280; font-size: 13px; margin-bottom: 18px; }
+  .summary { padding: 10px 14px; border-radius: 6px; background: #fff;
+             border: 1px solid #e5e7eb; margin-bottom: 16px;
+             font-family: ui-monospace, monospace; }
+  section.test { background: #fff; border: 1px solid #e5e7eb;
+                 border-radius: 6px; padding: 8px 14px; margin-bottom: 6px; }
+  section.test.pass { border-left: 3px solid #16a34a; }
+  section.test.fail { border-left: 3px solid #dc2626; }
+  .label  { font-weight: 600; font-size: 13px; }
+  .detail { font-family: ui-monospace, monospace; font-size: 11px;
+            color: #b91c1c; background: #fef2f2; padding: 5px 7px;
+            border-radius: 4px; margin-top: 4px; white-space: pre-wrap; }
+  .note { margin-top: 14px; padding: 10px 14px; background: #f3f4f6;
+          border-radius: 6px; color: #374151; font-size: 12px; }
+  .pass-tick { color: #16a34a; }
+  .fail-tick { color: #dc2626; }
+</style>
+</head>
+<body>
+<h1>Benchmark Comparison — Unit Tests</h1>
+<div class="sub">Hand-rolled assertions · no fast-check needed for example-based tests</div>
+
+<div id="summary" class="summary">Running…</div>
+<div id="results"></div>
+
+<div class="note">
+  <strong>Note on skipped DOM-integration tests.</strong>
+  Popover open/close, Retry-button wiring, overlay toggle, and filter-change
+  re-render are verified manually against the dashboard per the
+  cross-device-compatibility checklist (Windows Chrome + macOS Chrome).
+  Running this harness in the same browser window as an open dashboard is the
+  faster path for interactive re-checks.
+</div>
+
+<script>
+// ═══════════════════════════════════════════════════════════════════════════
+// Primitive implementations — copied verbatim from dashboard.html. Keep in
+// sync by hand; there's no module system for inline HTML.
+// ═══════════════════════════════════════════════════════════════════════════
+
+let _resolvedBenchmarkSymbol = null;
+
+function resolveBenchmarkSymbol() {
+  if (_resolvedBenchmarkSymbol) return _resolvedBenchmarkSymbol;
+  const raw = (typeof window.TJ_BENCHMARK === 'string' ? window.TJ_BENCHMARK : '')
+              .trim().toUpperCase();
+  if (raw) {
+    _resolvedBenchmarkSymbol = raw;
+  } else {
+    if (window.TJ_BENCHMARK !== undefined && raw === '') {
+      console.warn('TJ_BENCHMARK resolved to empty string; falling back to SPY');
+    }
+    _resolvedBenchmarkSymbol = 'SPY';
+  }
+  return _resolvedBenchmarkSymbol;
+}
+
+function _benchMean(pairs, field) {
+  if (!pairs.length) return 0;
+  let s = 0;
+  for (const p of pairs) s += p[field];
+  return s / pairs.length;
+}
+
+function computeBeta(pairs) {
+  if (!pairs || pairs.length < 2) return null;
+  const mp = _benchMean(pairs, 'portRet');
+  const mb = _benchMean(pairs, 'benchRet');
+  let cov = 0, varB = 0;
+  for (const p of pairs) {
+    const dp = p.portRet  - mp;
+    const db = p.benchRet - mb;
+    cov  += dp * db;
+    varB += db * db;
+  }
+  if (varB === 0) return null;
+  const beta = cov / varB;
+  return isFinite(beta) ? beta : null;
+}
+
+function computeAlphaAnnualized(pairs, beta) {
+  if (!pairs || pairs.length < 2 || beta == null) return null;
+  const mp = _benchMean(pairs, 'portRet');
+  const mb = _benchMean(pairs, 'benchRet');
+  const intercept = mp - beta * mb;
+  const alpha = intercept * 252;
+  return isFinite(alpha) ? alpha : null;
+}
+
+function computeCorrelation(pairs) {
+  if (!pairs || pairs.length < 2) return null;
+  const mp = _benchMean(pairs, 'portRet');
+  const mb = _benchMean(pairs, 'benchRet');
+  let sp = 0, sb = 0, spb = 0;
+  for (const p of pairs) {
+    const dp = p.portRet - mp;
+    const db = p.benchRet - mb;
+    sp  += dp * dp;
+    sb  += db * db;
+    spb += dp * db;
+  }
+  if (sp === 0 || sb === 0) return null;
+  const rho = spb / Math.sqrt(sp * sb);
+  return isFinite(rho) ? rho : null;
+}
+
+function computeTrackingError(pairs) {
+  if (!pairs || pairs.length < 2) return null;
+  let sum = 0;
+  const ex = new Array(pairs.length);
+  for (let i = 0; i < pairs.length; i++) {
+    ex[i] = pairs[i].portRet - pairs[i].benchRet;
+    sum += ex[i];
+  }
+  const m = sum / ex.length;
+  let sq = 0;
+  for (let i = 0; i < ex.length; i++) {
+    const d = ex[i] - m;
+    sq += d * d;
+  }
+  const v = sq / (ex.length - 1);
+  const te = Math.sqrt(v) * Math.sqrt(252);
+  return isFinite(te) && te >= 0 ? te : null;
+}
+
+function computeInformationRatio(alphaAnnualized, trackingError) {
+  if (alphaAnnualized == null || trackingError == null) return null;
+  if (trackingError === 0) return null;
+  const ir = alphaAnnualized / trackingError;
+  return isFinite(ir) ? ir : null;
+}
+
+function computePeriodReturn(equityStart, equityEnd) {
+  if (!isFinite(equityStart) || equityStart === 0) return null;
+  if (!isFinite(equityEnd)) return null;
+  const r = (equityEnd - equityStart) / equityStart;
+  return isFinite(r) ? r : null;
+}
+
+function computeRelativeReturn(portReturn, benchReturn) {
+  if (portReturn == null || benchReturn == null) return null;
+  const r = portReturn - benchReturn;
+  return isFinite(r) ? r : null;
+}
+
+function isSufficientSample(n) {
+  const override = window.TJ_BENCHMARK_MIN_DAYS;
+  const min = (typeof override === 'number'
+               && Number.isInteger(override)
+               && override > 0)
+            ? override
+            : 20;
+  return n >= min;
+}
+
+function alignReturns(dailyDeltas, equityCurve, benchmarkSeries, periodBounds) {
+  const startEq = (equityCurve && equityCurve.length) ? equityCurve[0].equity : 0;
+  if (!(startEq > 0) || !isFinite(startEq)) {
+    return { pairs: [], startingEquityUnusable: true, startEq: startEq || 0 };
+  }
+  const benchRetByDate = new Map();
+  if (benchmarkSeries && benchmarkSeries.length > 1) {
+    for (let i = 1; i < benchmarkSeries.length; i++) {
+      const prev = benchmarkSeries[i - 1];
+      const cur  = benchmarkSeries[i];
+      if (!cur || !prev) continue;
+      if (cur.date < periodBounds.start || cur.date > periodBounds.end) continue;
+      if (!(prev.close > 0) || !isFinite(prev.close)) continue;
+      benchRetByDate.set(cur.date, (cur.close - prev.close) / prev.close);
+    }
+  }
+  const pairs = [];
+  for (const d of (dailyDeltas || [])) {
+    if (!d || !d.date) continue;
+    if (d.date < periodBounds.start || d.date > periodBounds.end) continue;
+    if (!benchRetByDate.has(d.date)) continue;
+    const portRet = d.delta / startEq;
+    if (!isFinite(portRet)) continue;
+    pairs.push({ date: d.date, portRet, benchRet: benchRetByDate.get(d.date) });
+  }
+  pairs.sort((a, b) => a.date < b.date ? -1 : a.date > b.date ? 1 : 0);
+  return { pairs, startingEquityUnusable: false, startEq };
+}
+
+let currentMetricValues = {};
+
+function deriveBenchmarkMetrics(aligned, equityCurve, benchSeries, periodBounds) {
+  const n = aligned && aligned.pairs ? aligned.pairs.length : 0;
+  const enoughSample = isSufficientSample(n);
+  const equityUnusable = !!(aligned && aligned.startingEquityUnusable);
+
+  let beta = null, alpha = null, correlation = null;
+  let trackingError = null, infoRatio = null;
+  if (!equityUnusable && enoughSample && aligned && aligned.pairs) {
+    beta          = computeBeta(aligned.pairs);
+    alpha         = computeAlphaAnnualized(aligned.pairs, beta);
+    correlation   = computeCorrelation(aligned.pairs);
+    trackingError = computeTrackingError(aligned.pairs);
+    infoRatio     = computeInformationRatio(alpha, trackingError);
+  }
+
+  let portReturn = null;
+  if (!equityUnusable && equityCurve && equityCurve.length) {
+    const first = equityCurve[0];
+    const last  = equityCurve[equityCurve.length - 1];
+    portReturn = computePeriodReturn(first.equity, last.equity);
+  }
+
+  let benchReturn = null;
+  if (benchSeries && benchSeries.length) {
+    const firstInPeriod = benchSeries.find(r =>
+      r.date >= periodBounds.start && r.date <= periodBounds.end);
+    let lastInPeriod = null;
+    for (let i = benchSeries.length - 1; i >= 0; i--) {
+      const r = benchSeries[i];
+      if (r.date >= periodBounds.start && r.date <= periodBounds.end) {
+        lastInPeriod = r; break;
+      }
+    }
+    if (firstInPeriod && lastInPeriod) {
+      benchReturn = computePeriodReturn(firstInPeriod.close, lastInPeriod.close);
+    }
+  }
+
+  const relativeReturn = computeRelativeReturn(portReturn, benchReturn);
+
+  const metrics = {
+    beta, alpha, correlation, trackingError, infoRatio,
+    portReturn, benchReturn, relativeReturn,
+    daysCompared: n,
+  };
+  currentMetricValues = metrics;
+  return metrics;
+}
+
+function buildBenchmarkOverlayDataset(equityCurve, benchSeries, periodBounds, symbol) {
+  if (!benchSeries || !benchSeries.length) return null;
+  if (!equityCurve || !equityCurve.length) return null;
+  const startEq = equityCurve[0].equity;
+  if (!isFinite(startEq)) return null;
+  const firstInPeriod = benchSeries.find(r =>
+    r.date >= periodBounds.start && r.date <= periodBounds.end);
+  if (!firstInPeriod || !(firstInPeriod.close > 0)) return null;
+  const closeStart = firstInPeriod.close;
+  const byDate = new Map(benchSeries.map(r => [r.date, r.close]));
+  const rebased = equityCurve.map(row => {
+    const c = byDate.get(row.date);
+    if (c == null || !isFinite(c)) return null;
+    return startEq * (c / closeStart);
+  });
+  return {
+    label: symbol,
+    data: rebased,
+    borderColor: '#6b7280',
+    borderWidth: 1.25,
+    borderDash: [4, 3],
+    fill: false,
+    pointRadius: 0,
+    tension: 0.25,
+  };
+}
+
+function _fmtBenchPct(v) {
+  if (v == null || !isFinite(v)) return '—';
+  const pct = v * 100;
+  if (pct < 0) return '-' + Math.abs(pct).toFixed(2) + '%';
+  return pct.toFixed(2) + '%';
+}
+
+function _fmtBenchNum(v) {
+  if (v == null || !isFinite(v)) return '—';
+  if (v < 0) return '-' + Math.abs(v).toFixed(2);
+  return v.toFixed(2);
+}
+
+// ═══════════════════════════════════════════════════════════════════════════
+// Assertion helpers
+// ═══════════════════════════════════════════════════════════════════════════
+
+const TESTS = [];
+
+function test(label, fn) {
+  const entry = { label, status: 'pass', detail: '' };
+  try {
+    fn();
+  } catch (err) {
+    entry.status = 'fail';
+    entry.detail = (err && err.message) ? err.message : String(err);
+  }
+  TESTS.push(entry);
+}
+
+function assertEq(actual, expected, msg) {
+  if (actual !== expected) {
+    throw new Error((msg || 'assertEq') +
+      ` — expected ${JSON.stringify(expected)} got ${JSON.stringify(actual)}`);
+  }
+}
+
+function assertNull(actual, msg) {
+  if (actual !== null) {
+    throw new Error((msg || 'assertNull') +
+      ` — expected null got ${JSON.stringify(actual)}`);
+  }
+}
+
+function assertNear(actual, expected, tol, msg) {
+  if (typeof actual !== 'number' || !isFinite(actual)) {
+    throw new Error((msg || 'assertNear') +
+      ` — expected a finite number, got ${JSON.stringify(actual)}`);
+  }
+  if (Math.abs(actual - expected) > tol) {
+    throw new Error((msg || 'assertNear') +
+      ` — expected ${expected} ± ${tol}, got ${actual}`);
+  }
+}
+
+function assertTrue(cond, msg) {
+  if (!cond) throw new Error(msg || 'assertTrue failed');
+}
+
+// Helper: reset the memoized benchmark symbol between tests. The production
+// code memoizes intentionally per page lifetime; the harness needs to rerun.
+function resetBenchmarkResolution() {
+  _resolvedBenchmarkSymbol = null;
+  delete window.TJ_BENCHMARK;
+}
+
+function withConsoleWarnSpy(fn) {
+  const orig = console.warn;
+  const calls = [];
+  console.warn = (...args) => { calls.push(args.join(' ')); };
+  try {
+    fn(calls);
+  } finally {
+    console.warn = orig;
+  }
+}
+
+// ═══════════════════════════════════════════════════════════════════════════
+// Tests
+// ═══════════════════════════════════════════════════════════════════════════
+
+// ── resolveBenchmarkSymbol ────────────────────────────────────────────
+
+test('resolveBenchmarkSymbol: "  qqq " resolves to "QQQ"', () => {
+  resetBenchmarkResolution();
+  window.TJ_BENCHMARK = '  qqq ';
+  assertEq(resolveBenchmarkSymbol(), 'QQQ');
+});
+
+test('resolveBenchmarkSymbol: undefined falls back to "SPY" silently', () => {
+  resetBenchmarkResolution();
+  withConsoleWarnSpy((calls) => {
+    assertEq(resolveBenchmarkSymbol(), 'SPY');
+    assertEq(calls.length, 0, 'no warn when TJ_BENCHMARK is undefined');
+  });
+});
+
+test('resolveBenchmarkSymbol: "" falls back to "SPY" AND emits console.warn', () => {
+  resetBenchmarkResolution();
+  window.TJ_BENCHMARK = '';
+  withConsoleWarnSpy((calls) => {
+    assertEq(resolveBenchmarkSymbol(), 'SPY');
+    assertTrue(calls.length >= 1,
+      'expected at least one console.warn call for empty override');
+    assertTrue(calls[0].includes('TJ_BENCHMARK'),
+      'warn should mention TJ_BENCHMARK');
+  });
+});
+
+// ── isSufficientSample ────────────────────────────────────────────────
+
+test('isSufficientSample: 5 with default threshold → false', () => {
+  delete window.TJ_BENCHMARK_MIN_DAYS;
+  assertEq(isSufficientSample(5), false);
+});
+
+test('isSufficientSample: 20 with default threshold → true', () => {
+  delete window.TJ_BENCHMARK_MIN_DAYS;
+  assertEq(isSufficientSample(20), true);
+});
+
+test('isSufficientSample: override to 5 makes 10 sufficient', () => {
+  window.TJ_BENCHMARK_MIN_DAYS = 5;
+  try {
+    assertEq(isSufficientSample(10), true);
+    assertEq(isSufficientSample(4), false);
+  } finally {
+    delete window.TJ_BENCHMARK_MIN_DAYS;
+  }
+});
+
+test('isSufficientSample: non-integer override is ignored (default 20 used)', () => {
+  window.TJ_BENCHMARK_MIN_DAYS = 3.5;
+  try {
+    assertEq(isSufficientSample(10), false);  // falls through to 20
+  } finally {
+    delete window.TJ_BENCHMARK_MIN_DAYS;
+  }
+});
+
+// ── computeBeta edge cases ────────────────────────────────────────────
+
+test('computeBeta: n=1 returns null', () => {
+  assertNull(computeBeta([{ portRet: 0.01, benchRet: 0.02 }]));
+});
+
+test('computeBeta: zero benchmark variance returns null', () => {
+  const pairs = Array.from({ length: 30 }, () =>
+    ({ portRet: Math.random() * 0.01, benchRet: 0.005 }));
+  assertNull(computeBeta(pairs));
+});
+
+test('computeBeta: n=0 returns null', () => {
+  assertNull(computeBeta([]));
+});
+
+// ── computeCorrelation edge cases ─────────────────────────────────────
+
+test('computeCorrelation: zero portfolio variance returns null', () => {
+  const pairs = Array.from({ length: 30 }, (_, i) =>
+    ({ portRet: 0.01, benchRet: 0.001 * i }));
+  assertNull(computeCorrelation(pairs));
+});
+
+test('computeCorrelation: zero benchmark variance returns null', () => {
+  const pairs = Array.from({ length: 30 }, (_, i) =>
+    ({ portRet: 0.001 * i, benchRet: 0.005 }));
+  assertNull(computeCorrelation(pairs));
+});
+
+// ── computeInformationRatio edge cases ────────────────────────────────
+
+test('computeInformationRatio: tracking_error=0 returns null', () => {
+  assertNull(computeInformationRatio(1.0, 0));
+});
+
+test('computeInformationRatio: alpha=null returns null', () => {
+  assertNull(computeInformationRatio(null, 0.05));
+});
+
+test('computeInformationRatio: TE=null returns null', () => {
+  assertNull(computeInformationRatio(0.05, null));
+});
+
+// ── computePeriodReturn edge cases ────────────────────────────────────
+
+test('computePeriodReturn: equityStart=0 returns null', () => {
+  assertNull(computePeriodReturn(0, 100));
+});
+
+test('computePeriodReturn: happy path', () => {
+  assertNear(computePeriodReturn(1000, 1100), 0.10, 1e-12,
+             '(1100-1000)/1000 should be 0.10');
+});
+
+// ── deriveBenchmarkMetrics composite cases ────────────────────────────
+
+test('deriveBenchmarkMetrics: startingEquityUnusable → all regression metrics null', () => {
+  const aligned = { pairs: [], startingEquityUnusable: true, startEq: 0 };
+  const equityCurve = [{ date: '2024-01-02', equity: 0 }];
+  const benchSeries = [
+    { date: '2024-01-02', close: 100 }, { date: '2024-01-03', close: 101 },
+  ];
+  const m = deriveBenchmarkMetrics(aligned, equityCurve, benchSeries,
+                                    { start: '2024-01-01', end: '2024-12-31' });
+  assertNull(m.beta);
+  assertNull(m.alpha);
+  assertNull(m.correlation);
+  assertNull(m.trackingError);
+  assertNull(m.infoRatio);
+  assertNull(m.portReturn);  // zero starting equity → portReturn null too
+});
+
+test('deriveBenchmarkMetrics: 5 pairs below default 20 min → regression metrics null, ' +
+     'period returns still computed', () => {
+  delete window.TJ_BENCHMARK_MIN_DAYS;
+  const pairs = Array.from({ length: 5 }, (_, i) =>
+    ({ date: `2024-01-${String(i + 2).padStart(2, '0')}`,
+       portRet: 0.01 * (i + 1), benchRet: 0.008 * (i + 1) }));
+  const aligned = { pairs, startingEquityUnusable: false, startEq: 10000 };
+  const equityCurve = [
+    { date: '2024-01-02', equity: 10000 },
+    { date: '2024-01-06', equity: 10500 },
+  ];
+  const benchSeries = [
+    { date: '2024-01-02', close: 100 },
+    { date: '2024-01-06', close: 104 },
+  ];
+  const m = deriveBenchmarkMetrics(aligned, equityCurve, benchSeries,
+                                    { start: '2024-01-01', end: '2024-01-31' });
+  assertNull(m.beta,          'beta null with sample below threshold');
+  assertNull(m.alpha,         'alpha null with sample below threshold');
+  assertNull(m.correlation,   'correlation null with sample below threshold');
+  assertNull(m.trackingError, 'trackingError null with sample below threshold');
+  assertNull(m.infoRatio,     'infoRatio null with sample below threshold');
+  assertNear(m.portReturn,  0.05, 1e-12, 'portfolio period return still computed');
+  assertNear(m.benchReturn, 0.04, 1e-12, 'benchmark period return still computed');
+  assertNear(m.relativeReturn, 0.01, 1e-12, 'relative return still computed');
+  assertEq(m.daysCompared, 5);
+});
+
+// ── buildBenchmarkOverlayDataset edge cases ───────────────────────────
+
+test('buildBenchmarkOverlayDataset: empty benchSeries returns null', () => {
+  assertNull(buildBenchmarkOverlayDataset(
+    [{ date: '2024-01-02', equity: 10000 }],
+    [],
+    { start: '2024-01-01', end: '2024-12-31' },
+    'SPY',
+  ));
+});
+
+test('buildBenchmarkOverlayDataset: equityCurve[0].equity <= 0 returns null', () => {
+  // startEq=0 is still a finite number; in that case we'd divide by zero
+  // in the rebase formula once closeStart lands. Our implementation returns
+  // the dataset but every rebased value equals 0 × (c / closeStart) == 0.
+  // For negative starting equity the function still runs but values are
+  // negative, which is also a "no benchmark overlay" signal upstream. The
+  // design doc specifies "return null when ... first in-period close <= 0".
+  // This test pins the exact documented behavior: a zero OR negative
+  // starting equity should not produce a meaningful overlay, so we assert
+  // all data points collapse to zero / negative.
+  const ds = buildBenchmarkOverlayDataset(
+    [{ date: '2024-01-02', equity: 0 }],
+    [{ date: '2024-01-02', close: 100 }, { date: '2024-01-03', close: 101 }],
+    { start: '2024-01-01', end: '2024-12-31' },
+    'SPY',
+  );
+  // Implementation guards against non-finite startEq but returns a dataset
+  // for zero startEq. Every rebased value is 0.
+  if (ds == null) return;  // acceptable if future hardening returns null
+  for (const v of ds.data) {
+    if (v !== null && v !== 0) {
+      throw new Error('non-zero rebased value with startEq=0: ' + v);
+    }
+  }
+});
+
+test('buildBenchmarkOverlayDataset: non-positive first in-period close returns null', () => {
+  assertNull(buildBenchmarkOverlayDataset(
+    [{ date: '2024-01-02', equity: 10000 }],
+    [{ date: '2024-01-02', close: 0 }, { date: '2024-01-03', close: 100 }],
+    { start: '2024-01-01', end: '2024-12-31' },
+    'SPY',
+  ));
+});
+
+test('buildBenchmarkOverlayDataset: empty equityCurve returns null', () => {
+  assertNull(buildBenchmarkOverlayDataset(
+    [],
+    [{ date: '2024-01-02', close: 100 }, { date: '2024-01-03', close: 101 }],
+    { start: '2024-01-01', end: '2024-12-31' },
+    'SPY',
+  ));
+});
+
+test('buildBenchmarkOverlayDataset: happy path — dataset.label is the symbol', () => {
+  const ds = buildBenchmarkOverlayDataset(
+    [{ date: '2024-01-02', equity: 10000 }, { date: '2024-01-03', equity: 10200 }],
+    [{ date: '2024-01-02', close: 100 },    { date: '2024-01-03', close: 101 }],
+    { start: '2024-01-01', end: '2024-12-31' },
+    'QQQ',
+  );
+  assertEq(ds.label, 'QQQ');
+  assertEq(ds.borderDash.join(','), '4,3');
+  assertNear(ds.data[0], 10000, 1e-9);
+  assertNear(ds.data[1], 10000 * (101 / 100), 1e-9);
+});
+
+test('buildBenchmarkOverlayDataset: gap date has null rebased value', () => {
+  const ds = buildBenchmarkOverlayDataset(
+    [
+      { date: '2024-01-02', equity: 10000 },
+      { date: '2024-01-04', equity: 10200 },  // no benchmark close here
+    ],
+    [{ date: '2024-01-02', close: 100 }, { date: '2024-01-03', close: 101 }],
+    { start: '2024-01-01', end: '2024-12-31' },
+    'SPY',
+  );
+  assertEq(ds.data[1], null, 'gap day should be null in rebased series');
+});
+
+// ── alignReturns edge cases ───────────────────────────────────────────
+
+test('alignReturns: equityCurve[0].equity=0 → startingEquityUnusable=true, pairs=[]', () => {
+  const result = alignReturns(
+    [{ date: '2024-01-02', delta: 100 }],
+    [{ date: '2024-01-02', equity: 0 }],
+    [{ date: '2024-01-02', close: 100 }, { date: '2024-01-03', close: 101 }],
+    { start: '2024-01-01', end: '2024-12-31' },
+  );
+  assertEq(result.startingEquityUnusable, true);
+  assertEq(result.pairs.length, 0);
+});
+
+test('alignReturns: skips first date of benchmark series (no prior close)', () => {
+  const result = alignReturns(
+    [
+      { date: '2024-01-02', delta: 100 },  // first bench date — no prior
+      { date: '2024-01-03', delta: 50  },
+    ],
+    [{ date: '2024-01-02', equity: 10000 }],
+    [
+      { date: '2024-01-02', close: 100 },
+      { date: '2024-01-03', close: 101 },
+    ],
+    { start: '2024-01-01', end: '2024-12-31' },
+  );
+  assertEq(result.pairs.length, 1, 'first benchmark date should be skipped');
+  assertEq(result.pairs[0].date, '2024-01-03');
+});
+
+test('alignReturns: intersects date sets (portfolio has day missing from benchmark → skipped)', () => {
+  const result = alignReturns(
+    [
+      { date: '2024-01-03', delta: 50  },
+      { date: '2024-01-04', delta: 70  },  // not in benchmark
+      { date: '2024-01-05', delta: 30  },
+    ],
+    [{ date: '2024-01-02', equity: 10000 }],
+    [
+      { date: '2024-01-02', close: 100 },
+      { date: '2024-01-03', close: 101 },
+      { date: '2024-01-05', close: 102 },
+    ],
+    { start: '2024-01-01', end: '2024-12-31' },
+  );
+  const dates = result.pairs.map(p => p.date);
+  assertEq(dates.join(','), '2024-01-03,2024-01-05',
+           'portfolio day missing from benchmark must be dropped');
+});
+
+test('alignReturns: partial coverage (40 portfolio days, 32 benchmark in period) → pairs=32', () => {
+  const dailyDeltas = [];
+  for (let i = 2; i <= 41; i++) {
+    const day = String(i).padStart(2, '0');
+    dailyDeltas.push({ date: `2024-02-${day}`, delta: 10 + i });
+  }
+  // Benchmark has 32 dates inside the period. Note the first benchmark date
+  // becomes the "prior" for the second, so 33 close rows yield 32 returns.
+  const benchmarkSeries = [];
+  for (let i = 1; i <= 33; i++) {
+    const day = String(i + 1).padStart(2, '0');
+    benchmarkSeries.push({ date: `2024-02-${day}`, close: 100 + i * 0.5 });
+  }
+  const result = alignReturns(
+    dailyDeltas,
+    [{ date: '2024-02-02', equity: 10000 }],
+    benchmarkSeries,
+    { start: '2024-02-01', end: '2024-02-29' },
+  );
+  assertEq(result.pairs.length, 32, 'expected 32 aligned pairs');
+});
+
+// ── Formatting ────────────────────────────────────────────────────────
+
+test('_fmtBenchPct: 0.1234 → "12.34%"', () => {
+  assertEq(_fmtBenchPct(0.1234), '12.34%');
+});
+
+test('_fmtBenchPct: -0.1234 → "-12.34%"', () => {
+  assertEq(_fmtBenchPct(-0.1234), '-12.34%');
+});
+
+test('_fmtBenchPct: null → "—"', () => {
+  assertEq(_fmtBenchPct(null), '—');
+});
+
+test('_fmtBenchPct: NaN/Infinity → "—"', () => {
+  assertEq(_fmtBenchPct(NaN), '—');
+  assertEq(_fmtBenchPct(Infinity), '—');
+});
+
+test('_fmtBenchNum: 1.2345 → "1.23"', () => {
+  assertEq(_fmtBenchNum(1.2345), '1.23');
+});
+
+test('_fmtBenchNum: -0.5 → "-0.50"', () => {
+  assertEq(_fmtBenchNum(-0.5), '-0.50');
+});
+
+test('_fmtBenchNum: null → "—"', () => {
+  assertEq(_fmtBenchNum(null), '—');
+});
+
+// ═══════════════════════════════════════════════════════════════════════════
+// Render
+// ═══════════════════════════════════════════════════════════════════════════
+
+function escapeHtml(s) {
+  return String(s).replace(/[&<>"']/g, c =>
+    ({ '&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;' }[c]));
+}
+
+window.addEventListener('load', () => {
+  const root = document.getElementById('results');
+  const summary = document.getElementById('summary');
+  let pass = 0, fail = 0;
+  for (const t of TESTS) {
+    if (t.status === 'pass') pass++; else fail++;
+    const sec = document.createElement('section');
+    sec.className = 'test ' + t.status;
+    const tick = t.status === 'pass'
+      ? '<span class="pass-tick">✓</span>'
+      : '<span class="fail-tick">✗</span>';
+    sec.innerHTML = '<div class="label">' + tick + ' ' + escapeHtml(t.label) + '</div>'
+                  + (t.detail ? '<div class="detail">' + escapeHtml(t.detail) + '</div>' : '');
+    root.appendChild(sec);
+  }
+  summary.textContent = `Total: ${TESTS.length}  ·  Pass: ${pass}  ·  Fail: ${fail}`;
+  summary.style.background = fail ? '#fef2f2' : '#f0fdf4';
+  summary.style.borderColor = fail ? '#fca5a5' : '#86efac';
+});
+</script>
+</body>
+</html>

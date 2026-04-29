@@ -1,0 +1,13 @@
+{
+  "enabled": true,
+  "name": "Update docs after task completion",
+  "description": "After a spec task is completed, automatically update ARCHITECTURE.md, CHANGELOG.md, HANDOFF.md, and KNOWN_ISSUES.md to reflect the changes made.",
+  "version": "1",
+  "when": {
+    "type": "postTaskExecution"
+  },
+  "then": {
+    "type": "askAgent",
+    "prompt": "A spec task was just completed. Review what was changed and update the following docs files to reflect the changes:\n\n1. docs/ARCHITECTURE.md — Update if any new tables, endpoints, data flows, or architectural components were added or modified.\n2. docs/CHANGELOG.md — Add a dated entry describing what was implemented.\n3. docs/HANDOFF.md — Update if there are new setup steps, dependencies, or context someone picking up the project would need.\n4. docs/KNOWN_ISSUES.md — Add any new known limitations discovered during implementation, or mark issues as resolved if they were fixed.\n\nOnly update files that actually need changes based on what was implemented. Don't make changes if nothing relevant was added. Keep entries concise."
+  }
+}

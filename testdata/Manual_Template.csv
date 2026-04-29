@@ -1,0 +1,9 @@
+date,symbol,side,price,quantity,account,commission,fees,asset_type,tags,notes
+#   Fill in one row per trade. Columns: date symbol side price quantity are required.
+#   date: YYYY-MM-DD or full ISO YYYY-MM-DDTHH:MM:SS+0000
+#   side: buy or sell (lowercase)
+#   account: any label you want (e.g. 'IRA', 'Joint'); defaults to 'manual' if empty
+#   asset_type: stock / mutual fund / stock_option (defaults to stock)
+#   tags: comma-separated list inside quotes if more than one (e.g. "breakout,earnings")
+#   Lines whose symbol starts with '#' are treated as comments and skipped.
+2026-01-15,AAPL,buy,180.50,10,IRA,0,0,stock,"example","Example row — delete before importing"
